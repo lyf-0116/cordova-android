@@ -206,9 +206,10 @@ public class SystemWebViewClient extends WebViewClient {
     public void onPageStarted(WebView view, String url, Bitmap favicon) {
         super.onPageStarted(view, url, favicon);
         isCurrentlyLoading = true;
-        // Flush stale messages & reset plugins.
-        parentEngine.bridge.reset();
+        // Cancel in-flight plugin requests while the old page can still receive
+        // their cancellation, then flush stale messages and reset the bridge.
         parentEngine.client.onPageStarted(url);
+        parentEngine.bridge.reset();
     }
 
     /**

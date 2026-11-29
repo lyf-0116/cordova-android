@@ -355,7 +355,9 @@ public class CordovaPlugin {
     /**
      * Called when the WebView does a top-level navigation or refreshes.
      *
-     * <p>Plugins should stop any long-running processes and clean up internal state.</p>
+     * <p>Plugins should stop any long-running processes, cancel pending work, and
+     * clean up internal state. This is also called before the plugin is destroyed
+     * when the Cordova activity exits.</p>
      *
      * <p>Does nothing by default.</p>
      */

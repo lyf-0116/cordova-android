@@ -24,6 +24,7 @@ import android.content.Intent;
 import android.view.View;
 import android.webkit.ValueCallback;
 
+import org.apache.cordova.CallbackContext;
 import org.apache.cordova.CordovaInterface;
 import org.apache.cordova.CordovaPlugin;
 import org.apache.cordova.CordovaResourceApi;
@@ -39,6 +40,7 @@ import org.json.JSONObject;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.concurrent.ExecutorService;
 
@@ -173,5 +175,97 @@ public class NativeToJsMessageQueueTest {
         assertFalse(queue.isEmpty());
         String resultString = queue.popAndEncodeAsJs();
         assertEquals(resultString, "cordova.callbackFromNative('" + TEST_CALLBACK_ID + "',true,1,[null],false);");
+    }
+
+    @Test
+    public void testStalePluginResultIsReplacedWithCancellation()
+    {
+        NativeToJsMessageQueue queue = new NativeToJsMessageQueue();
+        queue.addBridgeMode(new NativeToJsMessageQueue.NoOpBridgeMode());
+        queue.setBridgeMode(0);
+        int previousGeneration = queue.getPageGeneration();
+
+        queue.reset();
+        queue.setBridgeMode(0);
+        queue.addPluginResult(
+                new PluginResult(PluginResult.Status.OK, "stale value"),
+                TEST_CALLBACK_ID,
+                previousGeneration);
+
+        assertFalse(queue.isEmpty());
+        String resultString = queue.popAndEncodeAsJs();
+        assertTrue(resultString.contains("'" + TEST_CALLBACK_ID + "',false,10"));
+        assertTrue(resultString.contains("Callback cancelled because the page changed."));
+        assertFalse(resultString.contains("stale value"));
+    }
+
+    @Test
+    public void testStaleCancellationWaitsForNextBridge()
+    {
+        NativeToJsMessageQueue queue = new NativeToJsMessageQueue();
+        queue.addBridgeMode(new NativeToJsMessageQueue.NoOpBridgeMode());
+        int previousGeneration = queue.getPageGeneration();
+        queue.reset();
+
+        queue.addPluginResult(
+                new PluginResult(PluginResult.Status.OK, "stale value"),
+                TEST_CALLBACK_ID,
+                previousGeneration);
+        assertTrue(queue.isEmpty());
+
+        queue.setBridgeMode(0);
+        assertFalse(queue.isEmpty());
+        assertTrue(queue.popAndEncodeAsJs().contains("'" + TEST_CALLBACK_ID + "',false,10"));
+    }
+
+    @Test
+    public void testCancellationWaitsForBridge()
+    {
+        NativeToJsMessageQueue queue = new NativeToJsMessageQueue();
+        queue.addBridgeMode(new NativeToJsMessageQueue.NoOpBridgeMode());
+        queue.addPluginResult(
+                new PluginResult(PluginResult.Status.CANCELLED, "page changed"),
+                TEST_CALLBACK_ID);
+        assertTrue(queue.isEmpty());
+
+        queue.setBridgeMode(0);
+        assertFalse(queue.isEmpty());
+        assertTrue(queue.popAndEncodeAsJs().contains("'" + TEST_CALLBACK_ID + "',false,10"));
+    }
+
+    @Test
+    public void testCallbackContextCancellationSettlesCallback()
+    {
+        final int pageGeneration = 7;
+        final PluginResult[] capturedResult = new PluginResult[1];
+        final int[] capturedGeneration = new int[] { -1 };
+        final int[] callbackCount = new int[] { 0 };
+
+        CordovaWebView webView = (CordovaWebView) Proxy.newProxyInstance(
+                CordovaWebView.class.getClassLoader(),
+                new Class<?>[] { CordovaWebView.class },
+                (proxy, method, args) -> {
+                    if ("getPageGeneration".equals(method.getName())) {
+                        return pageGeneration;
+                    }
+                    if ("sendPluginResult".equals(method.getName())) {
+                        callbackCount[0]++;
+                        capturedResult[0] = (PluginResult) args[0];
+                        if (args.length == 3) {
+                            capturedGeneration[0] = (int) args[2];
+                        }
+                    }
+                    return null;
+                });
+
+        CallbackContext callbackContext = new CallbackContext(TEST_CALLBACK_ID, webView);
+        callbackContext.cancel("page changed");
+        callbackContext.success("late result");
+
+        assertTrue(callbackContext.isFinished());
+        assertEquals(1, callbackCount[0]);
+        assertEquals(pageGeneration, capturedGeneration[0]);
+        assertEquals(PluginResult.Status.CANCELLED.ordinal(), capturedResult[0].getStatus());
+        assertEquals("page changed", capturedResult[0].getStrMessage());
     }
 }

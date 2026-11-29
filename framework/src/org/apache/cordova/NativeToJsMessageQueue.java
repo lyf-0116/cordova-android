@@ -54,6 +54,13 @@ public class NativeToJsMessageQueue {
     private final LinkedList<JsMessage> queue = new LinkedList<JsMessage>();
 
     /**
+     * Cancellation messages for callbacks from a previous page. These are kept
+     * until the next page enables its native-to-JS bridge so the new page can
+     * observe that the old callback was cancelled.
+     */
+    private final LinkedList<JsMessage> pendingCancellationMessages = new LinkedList<JsMessage>();
+
+    /**
      * The array of listeners that can be used to send messages to JS.
      */
     private ArrayList<BridgeMode> bridgeModes = new ArrayList<BridgeMode>();
@@ -65,6 +72,11 @@ public class NativeToJsMessageQueue {
      */
     private BridgeMode activeBridgeMode;
 
+    /**
+     * The current page generation used to reject results from stale pages.
+     */
+    private int pageGeneration;
+
     public void addBridgeMode(BridgeMode bridgeMode) {
         bridgeModes.add(bridgeMode);
     }
@@ -75,6 +87,10 @@ public class NativeToJsMessageQueue {
 
     public boolean isEmpty() {
         return queue.isEmpty();
+    }
+
+    public synchronized int getPageGeneration() {
+        return pageGeneration;
     }
 
     /**
@@ -91,6 +107,8 @@ public class NativeToJsMessageQueue {
                     activeBridgeMode = newMode;
                     if (newMode != null) {
                         newMode.reset();
+                        queue.addAll(pendingCancellationMessages);
+                        pendingCancellationMessages.clear();
                         if (!paused && !queue.isEmpty()) {
                             newMode.onNativeToJsMessageAvailable(this);
                         }
@@ -106,6 +124,7 @@ public class NativeToJsMessageQueue {
     public void reset() {
         synchronized (this) {
             queue.clear();
+            pageGeneration++;
             setBridgeMode(-1);
         }
     }
@@ -225,6 +244,18 @@ public class NativeToJsMessageQueue {
      * Add a JavaScript statement to the list.
      */
     public void addPluginResult(PluginResult result, String callbackId) {
+        addPluginResult(result, callbackId, getPageGeneration());
+    }
+
+    /**
+     * Add a plugin result only when it belongs to the current page.
+     *
+     * <p>If the callback was created by a previous page, the result is not
+     * delivered. A cancellation result is queued instead so a callback with the
+     * same id on the new page cannot consume the stale value and the old call
+     * always has an observable outcome.</p>
+     */
+    public void addPluginResult(PluginResult result, String callbackId, int callbackPageGeneration) {
         if (callbackId == null) {
             LOG.e(LOG_TAG, "Got plugin result with no callbackId", new Throwable());
             return;
@@ -243,7 +274,34 @@ public class NativeToJsMessageQueue {
             message = new JsMessage(sb.toString());
         }
 
-        enqueueMessage(message);
+        synchronized (this) {
+            if (callbackPageGeneration >= 0 && callbackPageGeneration != pageGeneration) {
+                LOG.w(LOG_TAG, "Dropping plugin result for callback from a previous page: " + callbackId);
+                PluginResult cancellation = new PluginResult(
+                        PluginResult.Status.CANCELLED,
+                        "Callback cancelled because the page changed.");
+                enqueueCancellationMessage(new JsMessage(cancellation, callbackId));
+                return;
+            }
+            if (result.getStatus() == PluginResult.Status.CANCELLED.ordinal()) {
+                enqueueCancellationMessage(message);
+            } else {
+                enqueueMessage(message);
+            }
+        }
+    }
+
+    private void enqueueCancellationMessage(JsMessage message) {
+        synchronized (this) {
+            if (activeBridgeMode == null) {
+                pendingCancellationMessages.add(message);
+                return;
+            }
+            queue.add(message);
+            if (!paused) {
+                activeBridgeMode.onNativeToJsMessageAvailable(this);
+            }
+        }
     }
 
     private void enqueueMessage(JsMessage message) {

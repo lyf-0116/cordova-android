@@ -369,6 +369,16 @@ public class CordovaWebViewImpl implements CordovaWebView {
     }
 
     @Override
+    public void sendPluginResult(PluginResult cr, String callbackId, int pageGeneration) {
+        nativeToJsMessageQueue.addPluginResult(cr, callbackId, pageGeneration);
+    }
+
+    @Override
+    public int getPageGeneration() {
+        return nativeToJsMessageQueue.getPageGeneration();
+    }
+
+    @Override
     public PluginManager getPluginManager() {
         return pluginManager;
     }
@@ -578,7 +588,9 @@ public class CordovaWebViewImpl implements CordovaWebView {
         // Cancel pending timeout timer.
         loadUrlTimeout++;
 
-        // Forward to plugins
+        // Give plugins that use onReset() to stop long-running work the same
+        // hook on activity exit that they receive on page navigation.
+        this.pluginManager.onReset();
         this.pluginManager.onDestroy();
 
         // TODO: about:blank is a bit special (and the default URL for new frames)

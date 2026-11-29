@@ -179,7 +179,8 @@ public class PluginResult {
         "IO error",
         "Invalid action",
         "JSON error",
-        "Error"
+        "Error",
+        "Callback cancelled"
     };
 
     public enum Status {
@@ -192,6 +193,7 @@ public class PluginResult {
         IO_EXCEPTION,
         INVALID_ACTION,
         JSON_EXCEPTION,
-        ERROR
+        ERROR,
+        CANCELLED
     }
 }

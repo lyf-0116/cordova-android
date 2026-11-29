@@ -173,6 +173,31 @@ public interface CordovaWebView {
 
     void sendPluginResult(PluginResult cr, String callbackId);
 
+    /**
+     * Sends a plugin result tagged with the page that created the callback.
+     *
+     * <p>Results from a previous page must not be delivered to the current page,
+     * where a callback id may have been reused. Implementations may override this
+     * to reject stale results before they are queued.</p>
+     *
+     * @param cr                the plugin result
+     * @param callbackId        the JavaScript callback id
+     * @param pageGeneration    the generation of the page that issued the call
+     */
+    default void sendPluginResult(PluginResult cr, String callbackId, int pageGeneration) {
+        sendPluginResult(cr, callbackId);
+    }
+
+    /**
+     * Returns the generation of the page currently attached to this WebView.
+     *
+     * @return the current page generation, or -1 when the implementation does not
+     *         expose page generations
+     */
+    default int getPageGeneration() {
+        return -1;
+    }
+
     PluginManager getPluginManager();
     CordovaWebViewEngine getEngine();
     CordovaPreferences getPreferences();

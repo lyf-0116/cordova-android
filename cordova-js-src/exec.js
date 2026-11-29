@@ -56,6 +56,11 @@ var jsToNativeBridgeMode; // Set lazily.
 var nativeToJsBridgeMode = nativeToJsModes.EVAL_BRIDGE;
 var pollEnabled = false;
 var bridgeSecret = -1;
+// Keep callback ids unique across document reloads. Native results from a
+// previous page carry the old value and can therefore never match a callback
+// registered by the new page.
+var pageId = 'p' + Date.now().toString(36) + Math.floor(Math.random() * 0x100000000).toString(36);
+var callbackCancelledStatus = 10; // PluginResult.Status.CANCELLED
 
 var messagesFromNative = [];
 var isProcessing = false;
@@ -86,7 +91,7 @@ function androidExec (success, fail, service, action, args) {
         }
     }
 
-    var callbackId = service + cordova.callbackId++;
+    var callbackId = service + cordova.callbackId++ + ':' + pageId;
     var argsJson = JSON.stringify(args);
     if (success || fail) {
         cordova.callbacks[callbackId] = { success, fail };
@@ -158,6 +163,7 @@ hookOnlineApis();
 
 androidExec.jsToNativeModes = jsToNativeModes;
 androidExec.nativeToJsModes = nativeToJsModes;
+androidExec.pageId = pageId;
 
 androidExec.setJsToNativeBridgeMode = function (mode) {
     if (mode === jsToNativeModes.JS_OBJECT && !window._cordovaNative) {
@@ -236,6 +242,16 @@ function processMessage (message) {
         var payloadMessage = message.slice(nextSpaceIdx + 1);
         var payload = [];
         buildPayload(payload, payloadMessage);
+        if (status === callbackCancelledStatus) {
+            var separator = callbackId.lastIndexOf(':');
+            var callbackPageId = separator === -1 ? null : callbackId.slice(separator + 1);
+            cordova.fireDocumentEvent('cordovacallbackcancelled', {
+                callbackId,
+                callbackPageId,
+                currentPageId: pageId,
+                message: payload[0]
+            });
+        }
         cordova.callbackFromNative(callbackId, success, status, payload, keepCallback);
     } else {
         console.log('processMessage failed: invalid message: ' + JSON.stringify(message));

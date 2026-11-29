@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.json.JSONException;
@@ -54,6 +55,7 @@ public class PluginManager {
     // List of service entries
     private final Map<String, CordovaPlugin> pluginMap = Collections.synchronizedMap(new LinkedHashMap<String, CordovaPlugin>());
     private final Map<String, PluginEntry> entryMap = Collections.synchronizedMap(new LinkedHashMap<String, PluginEntry>());
+    private final Map<String, CallbackContext> pendingCallbacks = Collections.synchronizedMap(new LinkedHashMap<String, CallbackContext>());
 
     private final CordovaInterface ctx;
     private final CordovaWebView app;
@@ -73,6 +75,7 @@ public class PluginManager {
 
     public void setPluginEntries(Collection<PluginEntry> pluginEntries) {
         if (isInitialized) {
+            this.onReset();
             this.onPause(false);
             this.onDestroy();
             pluginMap.clear();
@@ -92,6 +95,7 @@ public class PluginManager {
     public void init() {
         LOG.d(TAG, "init()");
         isInitialized = true;
+        this.onReset();
         this.onPause(false);
         this.onDestroy();
         pluginMap.clear();
@@ -139,10 +143,15 @@ public class PluginManager {
         if (plugin == null) {
             LOG.d(TAG, "exec() call to unknown plugin: " + service);
             PluginResult cr = new PluginResult(PluginResult.Status.CLASS_NOT_FOUND_EXCEPTION);
-            app.sendPluginResult(cr, callbackId);
+            CallbackContext callbackContext = new CallbackContext(
+                    callbackId, app, app.getPageGeneration(), this);
+            pendingCallbacks.put(callbackId, callbackContext);
+            callbackContext.sendPluginResult(cr);
             return;
         }
-        CallbackContext callbackContext = new CallbackContext(callbackId, app);
+        CallbackContext callbackContext = new CallbackContext(
+                callbackId, app, app.getPageGeneration(), this);
+        pendingCallbacks.put(callbackId, callbackContext);
         try {
             long pluginStartTime = System.currentTimeMillis();
             boolean wasValidAction = plugin.execute(action, rawArgs, callbackContext);
@@ -530,12 +539,41 @@ public class PluginManager {
      * Called when the app navigates or refreshes.
      */
     public void onReset() {
+        cancelPendingCallbacks();
         synchronized (this.pluginMap) {
             for (CordovaPlugin plugin : this.pluginMap.values()) {
                 if (plugin != null) {
                     plugin.onReset();
                 }
             }
+        }
+    }
+
+    void onCallbackFinished(CallbackContext callbackContext) {
+        synchronized (pendingCallbacks) {
+            CallbackContext pending = pendingCallbacks.get(callbackContext.getCallbackId());
+            if (pending == callbackContext) {
+                pendingCallbacks.remove(callbackContext.getCallbackId());
+            }
+        }
+    }
+
+    /**
+     * Cancels all callbacks that have not completed for the current page.
+     *
+     * <p>The pending table is cleared before the plugins are notified, so a
+     * plugin that ignores {@link CordovaPlugin#onReset()} can still not deliver
+     * a stale result. Cancellation results are sent before the bridge resets to
+     * give the old page a chance to settle its promises.</p>
+     */
+    private void cancelPendingCallbacks() {
+        List<CallbackContext> callbacks;
+        synchronized (pendingCallbacks) {
+            callbacks = new ArrayList<CallbackContext>(pendingCallbacks.values());
+            pendingCallbacks.clear();
+        }
+        for (CallbackContext callback : callbacks) {
+            callback.cancel("Callback cancelled because the page changed.");
         }
     }
 

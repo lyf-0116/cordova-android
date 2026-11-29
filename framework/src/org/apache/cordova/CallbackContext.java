@@ -29,12 +29,20 @@ public class CallbackContext {
 
     private String callbackId;
     private CordovaWebView webView;
+    private final int pageGeneration;
+    private final PluginManager pluginManager;
     protected boolean finished;
     private int changingThreads;
 
     public CallbackContext(String callbackId, CordovaWebView webView) {
+        this(callbackId, webView, webView == null ? -1 : webView.getPageGeneration(), null);
+    }
+
+    CallbackContext(String callbackId, CordovaWebView webView, int pageGeneration, PluginManager pluginManager) {
         this.callbackId = callbackId;
         this.webView = webView;
+        this.pageGeneration = pageGeneration;
+        this.pluginManager = pluginManager;
     }
 
     public boolean isFinished() {
@@ -49,6 +57,10 @@ public class CallbackContext {
         return callbackId;
     }
 
+    public int getPageGeneration() {
+        return pageGeneration;
+    }
+
     public void sendPluginResult(PluginResult pluginResult) {
         synchronized (this) {
             if (finished) {
@@ -58,7 +70,40 @@ public class CallbackContext {
                 finished = !pluginResult.getKeepCallback();
             }
         }
-        webView.sendPluginResult(pluginResult, callbackId);
+        if (webView != null) {
+            webView.sendPluginResult(pluginResult, callbackId, pageGeneration);
+        }
+        if (finished && pluginManager != null) {
+            pluginManager.onCallbackFinished(this);
+        }
+    }
+
+    /**
+     * Completes this callback as cancelled by the current page transition.
+     *
+     * <p>The cancellation is sent through the bridge so JavaScript can reject
+     * the pending promise instead of leaving it unsettled. If the bridge has
+     * already moved to a new page, the queue converts it into a cancellation
+     * event for that page.</p>
+     *
+     * @param message cancellation reason delivered to JavaScript
+     */
+    public void cancel(String message) {
+        synchronized (this) {
+            if (finished) {
+                return;
+            }
+            finished = true;
+        }
+        if (webView != null) {
+            webView.sendPluginResult(
+                    new PluginResult(PluginResult.Status.CANCELLED, message),
+                    callbackId,
+                    pageGeneration);
+        }
+        if (pluginManager != null) {
+            pluginManager.onCallbackFinished(this);
+        }
     }
 
     /**
