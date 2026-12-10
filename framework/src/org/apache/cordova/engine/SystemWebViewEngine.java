@@ -311,6 +311,7 @@ public class SystemWebViewEngine implements CordovaWebViewEngine {
     @Override
     public void destroy() {
         webView.chromeClient.destroyLastDialog();
+        webView.chromeClient.destroy();
         webView.destroy();
         // unregister the receiver
         if (receiver != null) {

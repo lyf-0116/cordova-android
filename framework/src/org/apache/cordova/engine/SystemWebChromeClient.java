@@ -20,8 +20,11 @@ package org.apache.cordova.engine;
 
 import java.io.IOException;
 import java.io.File;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 
@@ -66,11 +69,22 @@ import org.apache.cordova.LOG;
 public class SystemWebChromeClient extends WebChromeClient {
 
     private interface PermissionListener {
-        void onPermissionSelect(Boolean isGranted);
+        void onPermissionSelect(Map<String, Boolean> result);
+    }
+
+    private static class PendingPermissionRequest {
+        final String[] permissions;
+        final PermissionListener listener;
+
+        PendingPermissionRequest(String[] permissions, PermissionListener listener) {
+            this.permissions = permissions;
+            this.listener = listener;
+        }
     }
 
     private final ActivityResultLauncher<String[]> permissionLauncher;
-    private PermissionListener permissionListener;
+    private final Deque<PendingPermissionRequest> pendingPermissionRequests = new ArrayDeque<>();
+    private boolean permissionRequestInFlight = false;
     private static final int FILECHOOSER_RESULTCODE = 5173;
     private static final String LOG_TAG = "SystemWebChromeClient";
     protected final SystemWebViewEngine parentEngine;
@@ -83,15 +97,98 @@ public class SystemWebChromeClient extends WebChromeClient {
     public SystemWebChromeClient(SystemWebViewEngine parentEngine) {
         this.parentEngine = parentEngine;
         dialogsHelper = new CordovaDialogsHelper(parentEngine.webView.getContext());
-        permissionLauncher = parentEngine.cordova.getActivity().registerForActivityResult(new ActivityResultContracts.RequestMultiplePermissions(), isGranted -> {
-            if (permissionListener != null) {
-                boolean granted = true;
-                for (Map.Entry<String, Boolean> permission : isGranted.entrySet()) {
-                    if (!permission.getValue()) granted = false;
-                }
-                permissionListener.onPermissionSelect(granted);
-            }
+        permissionLauncher = parentEngine.cordova.getActivity().registerForActivityResult(new ActivityResultContracts.RequestMultiplePermissions(), result -> {
+            // A result is always paired with the oldest pending request, so back to
+            // back requests each receive their own outcome. An empty map means the
+            // request was cancelled, which listeners treat as a denial.
+            completePermissionRequest(result);
         });
+    }
+
+    /**
+     * Runs a runtime permission request, serializing concurrent requests so that
+     * only one system prompt is in flight at a time. Android drops the result of
+     * an earlier request when a second one is started while it is still pending,
+     * which used to leave the first requester waiting forever.
+     */
+    private void requestPermissionsSequentially(String[] permissions, PermissionListener listener) {
+        synchronized (pendingPermissionRequests) {
+            pendingPermissionRequests.addLast(new PendingPermissionRequest(permissions, listener));
+            if (permissionRequestInFlight) {
+                return;
+            }
+            permissionRequestInFlight = true;
+        }
+        launchNextPermissionRequest();
+    }
+
+    private void launchNextPermissionRequest() {
+        final PendingPermissionRequest next;
+        synchronized (pendingPermissionRequests) {
+            next = pendingPermissionRequests.peekFirst();
+            if (next == null) {
+                permissionRequestInFlight = false;
+                return;
+            }
+        }
+        try {
+            permissionLauncher.launch(next.permissions);
+        } catch (RuntimeException e) {
+            LOG.e(LOG_TAG, "Failed to launch permission request", e);
+            synchronized (pendingPermissionRequests) {
+                pendingPermissionRequests.pollFirst();
+            }
+            next.listener.onPermissionSelect(Collections.<String, Boolean>emptyMap());
+            launchNextPermissionRequest();
+        }
+    }
+
+    private void completePermissionRequest(Map<String, Boolean> result) {
+        PendingPermissionRequest current;
+        synchronized (pendingPermissionRequests) {
+            current = pendingPermissionRequests.pollFirst();
+        }
+        if (current != null) {
+            current.listener.onPermissionSelect(result);
+        }
+        launchNextPermissionRequest();
+    }
+
+    /**
+     * Denies every pending permission request. Called when the web view is being
+     * destroyed so that no requester is left waiting for an outcome.
+     */
+    public void destroy() {
+        Deque<PendingPermissionRequest> pending;
+        synchronized (pendingPermissionRequests) {
+            pending = new ArrayDeque<>(pendingPermissionRequests);
+            pendingPermissionRequests.clear();
+            permissionRequestInFlight = false;
+        }
+        for (PendingPermissionRequest request : pending) {
+            request.listener.onPermissionSelect(Collections.<String, Boolean>emptyMap());
+        }
+    }
+
+    private static boolean areAllPermissionsGranted(Map<String, Boolean> result) {
+        if (result.isEmpty()) {
+            return false;
+        }
+        for (Boolean granted : result.values()) {
+            if (!granted) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isAnyPermissionGranted(Map<String, Boolean> result) {
+        for (Boolean granted : result.values()) {
+            if (granted) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -166,7 +263,10 @@ public class SystemWebChromeClient extends WebChromeClient {
     /**
      * Instructs the client to show a prompt to ask the user to set the Geolocation permission state for the specified origin.
      *
-     * <p>This also checks for the Geolocation Plugin and requests permission from the application  to use Geolocation.</p>
+     * <p>This mirrors the real system permission state instead of always allowing the origin,
+     * so the page never sees geolocation as allowed when the user denied the permission in
+     * the system settings. When the permission is missing, it is requested and the prompt
+     * is answered with the actual outcome.</p>
      *
      * @param origin The origin of the web content attempting to use the Geolocation API.
      * @param callback The callback to use to set the permission state for the origin.
@@ -174,13 +274,18 @@ public class SystemWebChromeClient extends WebChromeClient {
     @Override
     public void onGeolocationPermissionsShowPrompt(String origin, Callback callback) {
         super.onGeolocationPermissionsShowPrompt(origin, callback);
-        callback.invoke(origin, true, false);
-        //Get the plugin, it should be loaded
-        CordovaPlugin geolocation = parentEngine.pluginManager.getPlugin("Geolocation");
-        if(geolocation != null && !geolocation.hasPermisssion())
-        {
-            geolocation.requestPermissions(0);
+        if (parentEngine.cordova.hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                || parentEngine.cordova.hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            callback.invoke(origin, true, false);
+            return;
         }
+        String[] permissions = new String[] {
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+        };
+        requestPermissionsSequentially(permissions, (result) -> {
+            callback.invoke(origin, isAnyPermissionGranted(result), false);
+        });
     }
 
     // API level 7 is required for this, see if we could lower this using something else
@@ -341,14 +446,13 @@ public class SystemWebChromeClient extends WebChromeClient {
         }
         if (!permissionList.isEmpty()) {
             String[] permissions = permissionList.toArray(new String[0]);
-            permissionListener = (isGranted) -> {
-                if (isGranted) {
+            requestPermissionsSequentially(permissions, (result) -> {
+                if (areAllPermissionsGranted(result)) {
                     request.grant(request.getResources());
                 } else {
                     request.deny();
                 }
-            };
-            permissionLauncher.launch(permissions);
+            });
         } else {
             request.grant(request.getResources());
         }

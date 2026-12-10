@@ -82,6 +82,10 @@ import androidx.core.view.WindowInsetsCompat;
 public class CordovaActivity extends AppCompatActivity {
     public static String TAG = "CordovaActivity";
 
+    // Mirrors the private android.app.Activity key under which the framework
+    // persists "a runtime permission request is in flight" in the instance state.
+    private static final String HAS_CURRENT_PERMISSIONS_REQUEST_KEY = "android:hasCurrentPermissionsRequest";
+
     // The WebView for our app
     protected CordovaWebView appView;
 
@@ -153,6 +157,16 @@ public class CordovaActivity extends AppCompatActivity {
         } else {
             getWindow().setFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN,
                     WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
+        }
+
+        if (savedInstanceState != null) {
+            // When the activity is destroyed while a runtime permission prompt is
+            // showing, the framework restores its "permission request in flight"
+            // marker, but the prompt's result may never be delivered to the
+            // recreated activity. While the marker is set, every call to
+            // Activity.requestPermissions() is silently cancelled without showing
+            // the system prompt, so drop the stale marker.
+            savedInstanceState.remove(HAS_CURRENT_PERMISSIONS_REQUEST_KEY);
         }
 
         super.onCreate(savedInstanceState);
